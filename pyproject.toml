@@ -1,0 +1,23 @@
+[project]
+name = "week1-async-agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "vikkired-14", email = "30293327+vikkired-14@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.0",
+    "langchain[google-genai]>=1.5.2",
+    "pydantic-settings>=2.16.3",
+    "python-dotenv>=1.2.4",
+    "uvicorn>=0.54.0",
+]
+
+[project.scripts]
+week1-async-agent = "week1_async_agent:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
