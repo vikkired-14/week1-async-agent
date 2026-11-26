@@ -16,7 +16,7 @@ class TriageReport(BaseModel):
 
 
 @tool
-def lookup_transaction(transaction_id: str) -> str:
+async def lookup_transaction(transaction_id: str) -> str:
     """Look up status and error logs for a ledger transaction ID (e.g., TXN-902)."""
     mock_ledger = {
         "TXN-901": "SETTLED | Amount: 4500.00 | No errors",
