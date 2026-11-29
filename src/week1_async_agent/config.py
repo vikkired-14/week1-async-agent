@@ -29,6 +29,11 @@ class Settings(BaseSettings):
     agent_recursion_limit: int = Field(default=8, ge=2, le=25)
     tool_max_retries: int = Field(default=2, ge=0, le=5)
 
+    # Database & RAG embeddings
+    database_url: str = "postgresql://triage:triage_dev@localhost:5432/triage_db"
+    embedding_model: str = "gemini-embedding-001"
+    embedding_dimensions: int = Field(default=768, ge=128, le=2000)
+
 
 @lru_cache
 def get_settings() -> Settings:
