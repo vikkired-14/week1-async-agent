@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from functools import lru_cache
 from typing import Any
 
 import psycopg
@@ -7,6 +8,7 @@ from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from pgvector import Vector
 from pgvector.psycopg import register_vector_async
 from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 
 from week1_async_agent.config import get_settings
 
@@ -56,39 +58,50 @@ LIMIT %(top_k)s;
 """
 
 
+@lru_cache
+def _get_query_embedder() -> GoogleGenerativeAIEmbeddings:
+    settings = get_settings()
+    return GoogleGenerativeAIEmbeddings(
+        model=settings.embedding_model,
+        task_type="RETRIEVAL_QUERY",
+        output_dimensionality=settings.embedding_dimensions,
+    )
+
+
+async def _execute_hybrid_rrf_query(
+    conn: psycopg.AsyncConnection[Any], params: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Execute the hybrid RRF SQL query with the given parameters."""
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(HYBRID_RRF_SQL, params)
+        return list(await cur.fetchall())
+
+
 async def hybrid_search_runbooks(
     query: str,
     *,
     top_k: int = 3,
     candidate_limit: int = 20,
     rrf_k: int = 60,
+    pool: AsyncConnectionPool | None = None,
 ) -> list[dict[str, Any]]:
     """Run pgvector semantic search + Postgres FTS and fuse rankings with RRF."""
-    settings = get_settings()
-    embedder = GoogleGenerativeAIEmbeddings(
-        model=settings.embedding_model,
-        task_type="RETRIEVAL_QUERY",
-        output_dimensionality=settings.embedding_dimensions,
-    )
-    query_vector = await embedder.aembed_query(query)
+    query_vector = await _get_query_embedder().aembed_query(query)
+    params: dict[str, Any] = {
+        "embedding": Vector(query_vector),
+        "query": query,
+        "candidate_limit": candidate_limit,
+        "rrf_k": rrf_k,
+        "top_k": top_k,
+    }
+    if pool is not None:
+        async with pool.connection(timeout=10.0) as conn:
+            return await _execute_hybrid_rrf_query(conn, params)
 
-    async with await psycopg.AsyncConnection.connect(
-        settings.database_url,
-        row_factory=dict_row,
-    ) as conn:
+    settings = get_settings()
+    async with psycopg.AsyncConnection.connect(settings.database_url) as conn:
         await register_vector_async(conn)
-        async with conn.cursor() as cur:
-            await cur.execute(
-                HYBRID_RRF_SQL,
-                {
-                    "embedding": Vector(query_vector),
-                    "query": query,
-                    "candidate_limit": candidate_limit,
-                    "rrf_k": rrf_k,
-                    "top_k": top_k,
-                },
-            )
-            return list(await cur.fetchall())
+        return await _execute_hybrid_rrf_query(conn, params)
 
 
 if __name__ == "__main__":

@@ -3,14 +3,16 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from week1_async_agent.agent import TriageReport, triage_agent
 from week1_async_agent.config import get_settings
+from week1_async_agent.db import check_db_ready, close_db_pool, init_db_pool
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -24,6 +26,18 @@ AGENT_RECURSION_LIMIT = settings.agent_recursion_limit
 
 class TriageRequest(BaseModel):
     message: str = Field(min_length=5, max_length=4000)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    await init_db_pool()
+    try:
+        yield
+    finally:
+        await close_db_pool()
+
+
+app = FastAPI(title="Week 1 Async AI Triage Service", lifespan=lifespan)
 
 
 def format_sse(event: str, data: dict[str, Any]) -> str:
@@ -139,3 +153,11 @@ async def triage_incident_stream(payload: TriageRequest) -> StreamingResponse:
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.get("/health/ready")
+async def readiness_check(response: Response) -> dict[str, str]:
+    if not await check_db_ready():
+        response.status_code = 503
+        return {"status": "not_ready", "database": "disconnected"}
+    return {"status": "ready", "database": "connected"}
