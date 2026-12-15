@@ -36,11 +36,8 @@ async def close_db_pool() -> None:
         _pool = None
 
 
-async def get_db_pool() -> AsyncConnectionPool:
-    """Get the async connection pool to the Postgres database, initializing it if necessary."""
-    global _pool
-    if _pool is None:
-        await init_db_pool()
+def get_db_pool() -> AsyncConnectionPool | None:
+    """Return the active connection pool, or None if not initialized."""
     return _pool
 
 
