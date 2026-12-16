@@ -30,7 +30,10 @@ class TriageReport(BaseModel):
     )
     runbook_citations: list[str] = Field(
         default_factory=list,
-        description="Runbook doc_id and section titles cited (e.g. 'reconciliation_runbook.md - Duplicate Idempotency Key During Reconciliation')",
+        description=(
+            "Runbook doc_id and section titles cited "
+            "(e.g. 'reconciliation_runbook.md - Duplicate Idempotency Key During Reconciliation')"
+        ),
     )
 
 
@@ -83,7 +86,7 @@ def build_triage_agent():
     """Factory that constructs the agent from active environment configuration."""
     return create_agent(
         model=settings.primary_model,
-        tools=[lookup_transaction,search_runbooks],
+        tools=[lookup_transaction, search_runbooks],
         middleware=[
             ToolRetryMiddleware(
                 max_retries=settings.tool_max_retries,

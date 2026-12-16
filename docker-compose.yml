@@ -17,5 +17,7 @@ services:
       timeout: 5s
       retries: 5
 
-volumes:
-  pgdata:
+  volumes:
+    - pgdata:/var/lib/postgresql/data
+    - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    - ./db/02-audit-log.sql:/docker-entrypoint-initdb.d/02-audit-log.sql:ro

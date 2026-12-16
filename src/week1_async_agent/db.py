@@ -24,7 +24,7 @@ async def init_db_pool() -> AsyncConnectionPool:
         await pool.open(wait=True, timeout=10.0)
         _pool = pool
         logger.info("PostgreSQL async connection pool opened (min=2, max=10)")
-        return _pool
+    return _pool
 
 
 async def close_db_pool() -> None:

@@ -99,7 +99,7 @@ async def hybrid_search_runbooks(
             return await _execute_hybrid_rrf_query(conn, params)
 
     settings = get_settings()
-    async with psycopg.AsyncConnection.connect(settings.database_url) as conn:
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as conn:
         await register_vector_async(conn)
         return await _execute_hybrid_rrf_query(conn, params)
 

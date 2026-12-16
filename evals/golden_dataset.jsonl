@@ -1,0 +1,6 @@
+{"id": "rag-exact-1", "type": "retrieval", "query": "DUPLICATE_IDEMPOTENCY_KEY", "expected_chunk_id": "reconciliation_runbook::section_1"}
+{"id": "rag-exact-2", "type": "retrieval", "query": "GATEWAY_SETTLEMENT_TIMEOUT", "expected_chunk_id": "reconciliation_runbook::section_2"}
+{"id": "rag-semantic-1", "type": "retrieval", "query": "debits and credits do not match during end of day close", "expected_chunk_id": "reconciliation_runbook::section_3"}
+{"id": "agent-txn-902", "type": "agent", "message": "Transaction TXN-902 failed during reconciliation. Please triage it.", "expected_severity": "HIGH", "expected_citation_substr": "reconciliation_runbook.md", "must_contain": "SKIPPED_DUPLICATE"}
+{"id": "agent-txn-901", "type": "agent", "message": "Please check the status of transaction TXN-901.", "expected_severity": "LOW", "expected_citation_substr": null, "must_contain": "SETTLED"}
+{"id": "agent-txn-999", "type": "agent", "message": "Investigate transaction TXN-999 which a customer reported missing.", "expected_severity": "LOW", "expected_citation_substr": null, "must_contain": "not found"}

@@ -62,8 +62,13 @@ async def ingest_runbooks() -> int:
     vectors = await embedder.aembed_documents(texts)
 
     upsert_sql = """
-                    INSERT INTO runbook_chunks (id, doc_id, section_title, error_codes, content, embedding)
-                    VALUES (%(id)s, %(doc_id)s, %(section_title)s, %(error_codes)s, %(content)s, %(embedding)s)
+                    INSERT INTO runbook_chunks (
+                        id, doc_id, section_title, error_codes, content, embedding
+                    )
+                    VALUES (
+                        %(id)s, %(doc_id)s, %(section_title)s,
+                        %(error_codes)s, %(content)s, %(embedding)s
+                    )
                     ON CONFLICT (id) DO UPDATE SET
                         section_title = EXCLUDED.section_title,
                         error_codes   = EXCLUDED.error_codes,
