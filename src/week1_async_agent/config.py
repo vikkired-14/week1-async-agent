@@ -24,8 +24,8 @@ class Settings(BaseSettings):
     primary_model: str = "google_genai:gemini-3.5-flash-lite"
     fallback_model: str = "google_genai:gemini-3.5-flash-lite"
 
-    agent_timeout_seconds: float = Field(default=25.0, gt=0)
-    stream_timeout_seconds: float = Field(default=30.0, gt=0)
+    agent_timeout_seconds: float = Field(default=25000.0, gt=0)
+    stream_timeout_seconds: float = Field(default=30000.0, gt=0)
     agent_recursion_limit: int = Field(default=8, ge=2, le=25)
     tool_max_retries: int = Field(default=2, ge=0, le=5)
 

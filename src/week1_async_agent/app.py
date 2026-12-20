@@ -4,13 +4,15 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import StreamingResponse
+from langgraph.types import Command
 from pydantic import BaseModel, Field
 
-from week1_async_agent.agent import TriageReport, triage_agent
+from week1_async_agent.agent import TriageReport, get_active_agent, triage_agent
 from week1_async_agent.audit import record_audit_log as record_triage_audit
 from week1_async_agent.config import get_settings
 from week1_async_agent.db import check_db_ready, close_db_pool, init_db_pool
@@ -26,6 +28,9 @@ AGENT_RECURSION_LIMIT = settings.agent_recursion_limit
 
 
 class TriageRequest(BaseModel):
+    thread_id: str | None = Field(
+        default=None, description="Existing incident thread ID for multi-turn follow-ups."
+    )
     message: str = Field(min_length=5, max_length=4000)
 
 
@@ -39,6 +44,30 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Week 1 Async AI Triage Service", lifespan=lifespan)
+
+
+class ApprovalRequest(BaseModel):
+    approved: bool = Field(description="True to approve remediation, False to reject")
+    reviewer: str = Field(min_length=2, max_length=100, description="On-call engineer name or ID")
+    notes: str = Field(default="", max_length=1000, description="Optional sign-off notes")
+
+
+class ThreadStateResponse(BaseModel):
+    thread_id: str
+    checkpoint_id: str | None = None
+    status: Literal["PENDING_APPROVAL", "COMPLETED", "IN_PROGRESS"]
+    next_nodes: list[str] = Field(default_factory=list)
+    pending_interrupt: dict[str, Any] | None = None
+    report: TriageReport | None = None
+
+
+def _extract_pending_interrupt(snapshot: Any) -> dict[str, Any] | None:
+    """Return the first pending interrupt payload from a LangGraph StateSnapshot, if any."""
+    for task in getattr(snapshot, "tasks", ()) or ():
+        for intr in getattr(task, "interrupts", ()) or ():
+            value = getattr(intr, "value", intr)
+            return value if isinstance(value, dict) else {"detail": value}
+    return None
 
 
 def format_sse(event: str, data: dict[str, Any]) -> str:
@@ -59,13 +88,19 @@ async def health_check() -> dict[str, Any]:
 
 
 @app.post("/v1/triage", response_model=TriageReport)
-async def triage_incident(payload: TriageRequest) -> TriageReport:
+async def triage_incident(payload: TriageRequest, response: Response) -> TriageReport:
     started_at = time.perf_counter()
+    active_thread_id = payload.thread_id or str(uuid4())
+    response.headers["X-Thread-ID"] = active_thread_id
+    agent = get_active_agent()
     try:
         result = await asyncio.wait_for(
-            triage_agent.ainvoke(
+            agent.ainvoke(
                 {"messages": [{"role": "user", "content": payload.message}]},
-                config={"recursion_limit": AGENT_RECURSION_LIMIT},
+                config={
+                    "recursion_limit": settings.agent_recursion_limit,
+                    "configurable": {"thread_id": active_thread_id},
+                },
             ),
             timeout=settings.agent_timeout_seconds,
         )
@@ -93,12 +128,19 @@ async def triage_incident(payload: TriageRequest) -> TriageReport:
         raise HTTPException(
             status_code=502, detail="Upstream AI triage service failed. Please retry."
         ) from exc
+
     report: TriageReport = result["structured_response"]
+    report.thread_id = active_thread_id
     latency_ms = int((time.perf_counter() - started_at) * 1000)
+
+    is_interrupted = bool(result.get("__interrupt__"))
+    aduit_status = "INTERRUPTED" if is_interrupted else "SUCCESS"
+    if is_interrupted:
+        response.status_code = 202
     await record_triage_audit(
         endpoint="/v1/triage",
         incident_message=payload.message,
-        status="SUCCESS",
+        status=aduit_status,
         latency_ms=latency_ms,
         report=report,
     )
@@ -218,3 +260,80 @@ async def readiness_check(response: Response) -> dict[str, str]:
         response.status_code = 503
         return {"status": "not_ready", "database": "disconnected"}
     return {"status": "ready", "database": "connected"}
+
+
+@app.post("/v1/triage/{thread_id}/approve", response_model=TriageReport)
+async def approve_triage(thread_id: str, payload: ApprovalRequest) -> TriageReport:
+    started_at = time.perf_counter()
+    agent = get_active_agent()
+    snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
+    if not snapshot.values and not snapshot.created_at:
+        raise HTTPException(
+            status_code=404, detail=f"No active triage thread found for ID {thread_id}"
+        )
+    pending = _extract_pending_interrupt(snapshot)
+    if pending is None:
+        raise HTTPException(
+            status_code=409, detail=f"No pending approval interrupt found for thread {thread_id}"
+        )
+    try:
+        result = await asyncio.wait_for(
+            agent.ainvoke(
+                Command(resume=payload.model_dump()),
+                config={
+                    "recursion_limit": settings.agent_recursion_limit,
+                    "configurable": {"thread_id": thread_id},
+                },
+            ),
+            timeout=settings.agent_timeout_seconds,
+        )
+    except TimeoutError as exc:
+        logger.warning("Approval resume timed out for thread %s", thread_id)
+        raise HTTPException(status_code=504, detail="Approval resume timed out.") from exc
+    except Exception as exc:
+        logger.exception("Failed to resume paused thread %s", thread_id)
+        raise HTTPException(
+            status_code=502,
+            detail="Failed to resume paused triage thread.",
+        ) from exc
+    report: TriageReport = result["structured_response"]
+    report.thread_id = thread_id
+    latency_ms = int((time.perf_counter() - started_at) * 1000)
+    audit_message = f"Reviewer={payload.reviewer} approved={payload.approved}: {payload.notes}"
+    await record_triage_audit(
+        endpoint=f"/v1/triage/{thread_id}/approve",
+        incident_message=audit_message,
+        status=report.approval_status,
+        latency_ms=latency_ms,
+        report=report,
+    )
+    return report
+
+
+@app.get("/v1/triage/{thread_id}", response_model=ThreadStateResponse)
+async def get_triage_thread_state(thread_id: str) -> ThreadStateResponse:
+    agent = get_active_agent()
+    snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
+    if not snapshot.values and not snapshot.created_at:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No active triage thread found for ID {thread_id}",
+        )
+    pending = _extract_pending_interrupt(snapshot)
+    status: Literal["PENDING_APPROVAL", "COMPLETED", "IN_PROGRESS"]
+    if pending is not None:
+        status = "PENDING_APPROVAL"
+    elif snapshot.next:
+        status = "IN_PROGRESS"
+    else:
+        status = "COMPLETED"
+    checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
+    report = snapshot.values.get("structured_response") if snapshot.values else None
+    return ThreadStateResponse(
+        thread_id=thread_id,
+        checkpoint_id=checkpoint_id,
+        status=status,
+        next_nodes=list(snapshot.next) or [],
+        pending_interrupt=pending,
+        report=report,
+    )
