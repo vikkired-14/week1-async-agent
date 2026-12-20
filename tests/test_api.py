@@ -117,7 +117,7 @@ async def test_triage_stream_emits_expected_sse_frames(
     monkeypatch.setattr(app_module.triage_agent, "astream_events", fake_astream_events)
 
     response = await client.post(
-        "/v1/triage/stream",
+        "/v1/triage/stream/legacy",
         json={"message": "Transaction TXN-902 failed during reconciliation."},
     )
 

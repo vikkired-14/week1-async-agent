@@ -75,6 +75,43 @@ def format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
+def _format_sse_event(event: str, data: dict[str, Any]) -> str:
+    """Format a named Server-Sent Event frame with a JSON payload."""
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+def _extract_interrupt_from_chunk(raw_interrupts: Any) -> dict[str, Any]:
+    """Unwrap the first Interrupt object from a LangGraph astream '__interrupt__' chunk."""
+    items = raw_interrupts if isinstance(raw_interrupts, (list, tuple)) else [raw_interrupts]
+    for intr in items:
+        value = getattr(intr, "value", intr)
+        return value if isinstance(value, dict) else {"detail": value}
+    return {"detail": "Human approval required"}
+
+def _summarize_node_update(node_name: str, node_output: Any) -> dict[str, Any]:
+    """Build a compact UI-friendly progress payload for a completed LangGraph node."""
+    summary: dict[str, Any] = {"node": node_name}
+    if not isinstance(node_output, dict):
+        return summary
+
+    if node_name == "tools":
+        messages = node_output.get("messages") or []
+        summary["tools_executed"] = [
+            getattr(msg, "name", "tool") for msg in messages if getattr(msg, "name", None)
+        ]
+    elif node_name == "policy_check":
+        summary["requires_approval"] = bool(node_output.get("requires_approval", False))
+        report = node_output.get("structured_response")
+        if report is not None:
+            summary["severity"] = report.severity
+            summary["approval_status"] = report.approval_status
+    elif node_name == "synthesize":
+        report = node_output.get("structured_response")
+        if report is not None:
+            summary["transaction_id"] = report.transaction_id
+
+    return summary
+
+
 @app.get("/health")
 async def health_check() -> dict[str, Any]:
     return {
@@ -147,7 +184,7 @@ async def triage_incident(payload: TriageRequest, response: Response) -> TriageR
     return report
 
 
-@app.post("/v1/triage/stream")
+@app.post("/v1/triage/stream/legacy")
 async def triage_incident_stream(payload: TriageRequest) -> StreamingResponse:
     async def event_generator() -> AsyncIterator[str]:
         started_at = time.perf_counter()
@@ -337,3 +374,97 @@ async def get_triage_thread_state(thread_id: str) -> ThreadStateResponse:
         pending_interrupt=pending,
         report=report,
     )
+
+
+@app.post("/v1/triage/stream")
+async def stream_triage_incident(payload: TriageRequest) -> StreamingResponse:
+    started_at = time.perf_counter()
+    active_thread_id = payload.thread_id or str(uuid4())
+    agent = get_active_agent()
+
+    async def event_stream() -> AsyncIterator[str]:
+        latest_report: TriageReport | None = None
+        interrupted = False
+        audit_status = "SUCCESS"
+
+        # Emit thread_started at t=0ms so clients know the thread_id even if the stream drops
+        yield _format_sse_event("thread_started", {"thread_id": active_thread_id})
+
+        try:
+            async with asyncio.timeout(settings.agent_timeout_seconds):
+                async for chunk in agent.astream(
+                    {"messages": [{"role": "user", "content": payload.message}]},
+                    config={
+                        "recursion_limit": settings.agent_recursion_limit,
+                        "configurable": {"thread_id": active_thread_id},
+                    },
+                    stream_mode="updates",
+                ):
+                    if "__interrupt__" in chunk:
+                        interrupted = True
+                        audit_status = "PENDING_APPROVAL"
+                        interrupt_payload = _extract_interrupt_from_chunk(chunk["__interrupt__"])
+                        yield _format_sse_event("approval_required", 
+                                                {"thread_id": active_thread_id,
+                                                 "interrupt": interrupt_payload,
+                                                 "report": latest_report.model_dump() if 
+                                                                        latest_report else None})
+                        continue
+                    else:
+                        for node_name, node_output in chunk.items():
+                            if isinstance(node_output, dict):
+                                raw_report = node_output.get("structured_response")
+                                if raw_report is not None:
+                                    latest_report = (
+                                        raw_report if isinstance(raw_report, TriageReport)
+                                        else TriageReport.model_validate(raw_report)
+                                    )
+                                    latest_report.thread_id = active_thread_id
+                            yield _format_sse_event(
+                                "node_update", _summarize_node_update(node_name, node_output)
+                            )
+            if not interrupted:
+                yield _format_sse_event(
+                    "completed",
+                    {
+                        "thread_id": active_thread_id,
+                        "report": latest_report.model_dump() if latest_report else None,
+                    },
+                )
+        except TimeoutError:
+            audit_status = "TIMEOUT"
+            logger.warning("Streaming triage timed out for thread %s", active_thread_id)
+            yield _format_sse_event(
+                "error",
+                {"thread_id": active_thread_id, "detail": "Streaming triage timed out"}
+            )
+        except Exception:
+            audit_status = "ERROR"
+            logger.exception("Streaming triage failed for thread %s", active_thread_id)
+            yield _format_sse_event(
+                "error",
+                {
+                    "thread_id": active_thread_id,
+                    "detail": "Streaming triage failed unexpectedly",
+                }
+            )
+        finally:
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            await record_triage_audit(
+                endpoint="/v1/triage/stream",
+                incident_message=payload.message,
+                status=audit_status,
+                latency_ms=latency_ms,
+                report=latest_report,
+            )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "X-Thread-ID": active_thread_id,
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
