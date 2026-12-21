@@ -1,0 +1,56 @@
+[
+  {
+    "case_id": "err-01",
+    "category": "exact_error_code",
+    "query": "Payment hit UPSTREAM_503 with GATEWAY_SETTLEMENT_TIMEOUT",
+    "expected_sources": ["reconciliation_runbook.md#Gateway Settlement Timeout Recovery"]
+  },
+  {
+    "case_id": "err-02",
+    "category": "exact_error_code",
+    "query": "Batch stopped with DUPLICATE_IDEMPOTENCY_KEY and RECON_BATCH_CONFLICT",
+    "expected_sources": ["reconciliation_runbook.md#Duplicate Idempotency Key During Reconciliation"]
+  },
+  {
+    "case_id": "err-03",
+    "category": "exact_error_code",
+    "query": "Alert triggered for DOUBLE_ENTRY_IMBALANCE and LEDGER_BALANCE_MISMATCH",
+    "expected_sources": ["reconciliation_runbook.md#Ledger Balance Drift Investigation"]
+  },
+  {
+    "case_id": "sem-01",
+    "category": "semantic_paraphrase",
+    "query": "Upstream bank partner stopped responding and left payout pending",
+    "expected_sources": ["reconciliation_runbook.md#Gateway Settlement Timeout Recovery"]
+  },
+  {
+    "case_id": "sem-02",
+    "category": "semantic_paraphrase",
+    "query": "Retried event created duplicate entry while syncing settled batch",
+    "expected_sources": ["reconciliation_runbook.md#Duplicate Idempotency Key During Reconciliation"]
+  },
+  {
+    "case_id": "sem-03",
+    "category": "semantic_paraphrase",
+    "query": "Debits and credits no longer sum to zero across accounts",
+    "expected_sources": ["reconciliation_runbook.md#Ledger Balance Drift Investigation"]
+  },
+  {
+    "case_id": "multi-01",
+    "category": "multi_source",
+    "query": "Upstream timeout left settlement pending and caused a ledger imbalance",
+    "expected_sources": [
+      "reconciliation_runbook.md#Gateway Settlement Timeout Recovery",
+      "reconciliation_runbook.md#Ledger Balance Drift Investigation"
+    ]
+  },
+  {
+    "case_id": "multi-02",
+    "category": "multi_source",
+    "query": "Duplicate key conflict during batch sync drifted account totals",
+    "expected_sources": [
+      "reconciliation_runbook.md#Duplicate Idempotency Key During Reconciliation",
+      "reconciliation_runbook.md#Ledger Balance Drift Investigation"
+    ]
+  }
+]

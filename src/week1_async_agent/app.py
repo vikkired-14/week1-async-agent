@@ -4,7 +4,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Response
@@ -20,8 +20,10 @@ from week1_async_agent.db import (
     acquire_thread_lock,
     check_db_ready,
     close_db_pool,
+    get_db_pool,
     init_db_pool,
 )
+from week1_async_agent.rag.retriever import hybrid_search_runbooks
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -564,3 +566,22 @@ async def get_triage_thread_history(
         total_returned=len(checkpoints),
         checkpoints=checkpoints,
     )
+
+
+@app.get("/v1/debug/search", include_in_schema=True)
+async def debug_search_runbooks(
+    q: Annotated[str, Query(min_length=1, max_length=500)],
+    k: Annotated[int, Query(ge=1, le=10)] = 3,
+) -> dict[str, object]:
+    rows = await hybrid_search_runbooks(q, top_k=k, pool=get_db_pool())
+    sources = [str(row["doc_id"]) for row in rows]
+    hits = [
+        {
+            "doc_id": row["doc_id"],
+            "section_title": row["section_title"],
+            "error_codes": row.get("error_codes") or [],
+            "content": row["content"],
+        }
+        for row in rows
+    ]
+    return {"query": q, "k": k, "sources": sources, "hits": hits}

@@ -120,20 +120,5 @@ async def evaluate_retriever(
     mean_mrr = round(sum(r.reciprocal_rank for r in results) / len(results), 4)
     passed_gate = mean_recall >= min_recall and mean_mrr >= min_mrr
     return EvalSummary(
-        k, 
-        len(cases),
-        mean_recall,
-        mean_mrr,
-        passed_gate, 
-        _group_by_category(results),
-        results
+        k, len(cases), mean_recall, mean_mrr, passed_gate, _group_by_category(results), results
     )
-
-
-# k: int
-#     total_cases: int
-#     mean_recall_at_k: float
-#     mean_mrr: float
-#     passed_gate: bool
-#     category_scores: dict[str, tuple[float, float]]  # category -> (mean_recall, mean_mrr)
-#     results: list[CaseResult]
