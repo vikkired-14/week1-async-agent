@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from langgraph.types import Command
 from pydantic import BaseModel, Field
@@ -15,7 +15,13 @@ from pydantic import BaseModel, Field
 from week1_async_agent.agent import TriageReport, get_active_agent, triage_agent
 from week1_async_agent.audit import record_audit_log as record_triage_audit
 from week1_async_agent.config import get_settings
-from week1_async_agent.db import check_db_ready, close_db_pool, init_db_pool
+from week1_async_agent.db import (
+    ThreadLockConflictError,
+    acquire_thread_lock,
+    check_db_ready,
+    close_db_pool,
+    init_db_pool,
+)
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -32,6 +38,23 @@ class TriageRequest(BaseModel):
         default=None, description="Existing incident thread ID for multi-turn follow-ups."
     )
     message: str = Field(min_length=5, max_length=4000)
+
+
+class CheckpointSummary(BaseModel):
+    checkpoint_id: str | None = None
+    parent_checkpoint_id: str | None = None
+    step: int | None = None
+    source: str | None = None
+    created_at: str | None = None
+    next_nodes: list[str] = Field(default_factory=list)
+    has_pending_interrupt: bool = False
+    approval_status: str | None = None
+
+
+class ThreadHistoryResponse(BaseModel):
+    thread_id: str
+    total_returned: int
+    checkpoints: list[CheckpointSummary]
 
 
 @asynccontextmanager
@@ -79,6 +102,7 @@ def _format_sse_event(event: str, data: dict[str, Any]) -> str:
     """Format a named Server-Sent Event frame with a JSON payload."""
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
+
 def _extract_interrupt_from_chunk(raw_interrupts: Any) -> dict[str, Any]:
     """Unwrap the first Interrupt object from a LangGraph astream '__interrupt__' chunk."""
     items = raw_interrupts if isinstance(raw_interrupts, (list, tuple)) else [raw_interrupts]
@@ -86,6 +110,7 @@ def _extract_interrupt_from_chunk(raw_interrupts: Any) -> dict[str, Any]:
         value = getattr(intr, "value", intr)
         return value if isinstance(value, dict) else {"detail": value}
     return {"detail": "Human approval required"}
+
 
 def _summarize_node_update(node_name: str, node_output: Any) -> dict[str, Any]:
     """Build a compact UI-friendly progress payload for a completed LangGraph node."""
@@ -131,16 +156,19 @@ async def triage_incident(payload: TriageRequest, response: Response) -> TriageR
     response.headers["X-Thread-ID"] = active_thread_id
     agent = get_active_agent()
     try:
-        result = await asyncio.wait_for(
-            agent.ainvoke(
-                {"messages": [{"role": "user", "content": payload.message}]},
-                config={
-                    "recursion_limit": settings.agent_recursion_limit,
-                    "configurable": {"thread_id": active_thread_id},
-                },
-            ),
-            timeout=settings.agent_timeout_seconds,
-        )
+        async with acquire_thread_lock(active_thread_id):
+            result = await asyncio.wait_for(
+                agent.ainvoke(
+                    {"messages": [{"role": "user", "content": payload.message}]},
+                    config={
+                        "recursion_limit": settings.agent_recursion_limit,
+                        "configurable": {"thread_id": active_thread_id},
+                    },
+                ),
+                timeout=settings.agent_timeout_seconds,
+            )
+    except ThreadLockConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TimeoutError as exc:
         latency_ms = int((time.perf_counter() - started_at) * 1000)
         await record_triage_audit(
@@ -303,27 +331,33 @@ async def readiness_check(response: Response) -> dict[str, str]:
 async def approve_triage(thread_id: str, payload: ApprovalRequest) -> TriageReport:
     started_at = time.perf_counter()
     agent = get_active_agent()
-    snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
-    if not snapshot.values and not snapshot.created_at:
-        raise HTTPException(
-            status_code=404, detail=f"No active triage thread found for ID {thread_id}"
-        )
-    pending = _extract_pending_interrupt(snapshot)
-    if pending is None:
-        raise HTTPException(
-            status_code=409, detail=f"No pending approval interrupt found for thread {thread_id}"
-        )
     try:
-        result = await asyncio.wait_for(
-            agent.ainvoke(
-                Command(resume=payload.model_dump()),
-                config={
-                    "recursion_limit": settings.agent_recursion_limit,
-                    "configurable": {"thread_id": thread_id},
-                },
-            ),
-            timeout=settings.agent_timeout_seconds,
-        )
+        async with acquire_thread_lock(thread_id):
+            snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
+            if not snapshot.values and not snapshot.created_at:
+                raise HTTPException(
+                    status_code=404, detail=f"No active triage thread found for ID {thread_id}"
+                )
+            pending = _extract_pending_interrupt(snapshot)
+            if pending is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"No pending approval interrupt found for thread {thread_id}",
+                )
+            result = await asyncio.wait_for(
+                agent.ainvoke(
+                    Command(resume=payload.model_dump()),
+                    config={
+                        "recursion_limit": settings.agent_recursion_limit,
+                        "configurable": {"thread_id": thread_id},
+                    },
+                ),
+                timeout=settings.agent_timeout_seconds,
+            )
+    except HTTPException:
+        raise
+    except ThreadLockConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TimeoutError as exc:
         logger.warning("Approval resume timed out for thread %s", thread_id)
         raise HTTPException(status_code=504, detail="Approval resume timed out.") from exc
@@ -391,52 +425,64 @@ async def stream_triage_incident(payload: TriageRequest) -> StreamingResponse:
         yield _format_sse_event("thread_started", {"thread_id": active_thread_id})
 
         try:
-            async with asyncio.timeout(settings.agent_timeout_seconds):
-                async for chunk in agent.astream(
-                    {"messages": [{"role": "user", "content": payload.message}]},
-                    config={
-                        "recursion_limit": settings.agent_recursion_limit,
-                        "configurable": {"thread_id": active_thread_id},
-                    },
-                    stream_mode="updates",
-                ):
-                    if "__interrupt__" in chunk:
-                        interrupted = True
-                        audit_status = "PENDING_APPROVAL"
-                        interrupt_payload = _extract_interrupt_from_chunk(chunk["__interrupt__"])
-                        yield _format_sse_event("approval_required", 
-                                                {"thread_id": active_thread_id,
-                                                 "interrupt": interrupt_payload,
-                                                 "report": latest_report.model_dump() if 
-                                                                        latest_report else None})
-                        continue
-                    else:
-                        for node_name, node_output in chunk.items():
-                            if isinstance(node_output, dict):
-                                raw_report = node_output.get("structured_response")
-                                if raw_report is not None:
-                                    latest_report = (
-                                        raw_report if isinstance(raw_report, TriageReport)
-                                        else TriageReport.model_validate(raw_report)
-                                    )
-                                    latest_report.thread_id = active_thread_id
-                            yield _format_sse_event(
-                                "node_update", _summarize_node_update(node_name, node_output)
+            async with acquire_thread_lock(active_thread_id):
+                async with asyncio.timeout(settings.agent_timeout_seconds):
+                    async for chunk in agent.astream(
+                        {"messages": [{"role": "user", "content": payload.message}]},
+                        config={
+                            "recursion_limit": settings.agent_recursion_limit,
+                            "configurable": {"thread_id": active_thread_id},
+                        },
+                        stream_mode="updates",
+                    ):
+                        if "__interrupt__" in chunk:
+                            interrupted = True
+                            audit_status = "PENDING_APPROVAL"
+                            interrupt_payload = _extract_interrupt_from_chunk(
+                                chunk["__interrupt__"]
                             )
-            if not interrupted:
-                yield _format_sse_event(
-                    "completed",
-                    {
-                        "thread_id": active_thread_id,
-                        "report": latest_report.model_dump() if latest_report else None,
-                    },
-                )
+                            yield _format_sse_event(
+                                "approval_required",
+                                {
+                                    "thread_id": active_thread_id,
+                                    "interrupt": interrupt_payload,
+                                    "report": latest_report.model_dump() if latest_report else None,
+                                },
+                            )
+                            continue
+                        else:
+                            for node_name, node_output in chunk.items():
+                                if isinstance(node_output, dict):
+                                    raw_report = node_output.get("structured_response")
+                                    if raw_report is not None:
+                                        latest_report = (
+                                            raw_report
+                                            if isinstance(raw_report, TriageReport)
+                                            else TriageReport.model_validate(raw_report)
+                                        )
+                                        latest_report.thread_id = active_thread_id
+                                yield _format_sse_event(
+                                    "node_update", _summarize_node_update(node_name, node_output)
+                                )
+                if not interrupted:
+                    yield _format_sse_event(
+                        "completed",
+                        {
+                            "thread_id": active_thread_id,
+                            "report": latest_report.model_dump() if latest_report else None,
+                        },
+                    )
         except TimeoutError:
             audit_status = "TIMEOUT"
             logger.warning("Streaming triage timed out for thread %s", active_thread_id)
             yield _format_sse_event(
+                "error", {"thread_id": active_thread_id, "detail": "Streaming triage timed out"}
+            )
+        except ThreadLockConflictError as exc:
+            audit_status = "CONFLICT"
+            yield _format_sse_event(
                 "error",
-                {"thread_id": active_thread_id, "detail": "Streaming triage timed out"}
+                {"thread_id": active_thread_id, "detail": str(exc)},
             )
         except Exception:
             audit_status = "ERROR"
@@ -446,7 +492,7 @@ async def stream_triage_incident(payload: TriageRequest) -> StreamingResponse:
                 {
                     "thread_id": active_thread_id,
                     "detail": "Streaming triage failed unexpectedly",
-                }
+                },
             )
         finally:
             latency_ms = int((time.perf_counter() - started_at) * 1000)
@@ -468,3 +514,53 @@ async def stream_triage_incident(payload: TriageRequest) -> StreamingResponse:
         },
     )
 
+
+def _snapshot_to_checkpoint_summary(snapshot: Any) -> CheckpointSummary:
+    """Convert a LangGraph StateSnapshot into a compact audit/time-travel summary."""
+    cfg = snapshot.config.get("configurable", {}) if getattr(snapshot, "config", None) else {}
+    parent_cfg = (
+        snapshot.parent_config.get("configurable", {})
+        if getattr(snapshot, "parent_config", None)
+        else {}
+    )
+    metadata = getattr(snapshot, "metadata", None) or {}
+    values = getattr(snapshot, "values", None) or {}
+    report = values.get("structured_response")
+    approval_status: str | None = None
+    if report is not None:
+        approval_status = getattr(report, "approval_status", None)
+
+    return CheckpointSummary(
+        checkpoint_id=cfg.get("checkpoint_id"),
+        parent_checkpoint_id=parent_cfg.get("checkpoint_id"),
+        step=metadata.get("step"),
+        source=metadata.get("source"),
+        created_at=getattr(snapshot, "created_at", None),
+        next_nodes=list(getattr(snapshot, "next", ()) or ()),
+        has_pending_interrupt=_extract_pending_interrupt(snapshot) is not None,
+        approval_status=approval_status,
+    )
+
+
+@app.get("/v1/triage/{thread_id}/history", response_model=ThreadHistoryResponse)
+async def get_triage_thread_history(
+    thread_id: str,
+    limit: int = Query(default=20, ge=1, le=100),
+) -> ThreadHistoryResponse:
+    agent = get_active_agent()
+    checkpoints: list[CheckpointSummary] = []
+
+    async for snapshot in agent.aget_state_history(
+        {"configurable": {"thread_id": thread_id}}, limit=limit
+    ):
+        checkpoints.append(_snapshot_to_checkpoint_summary(snapshot))
+    if not checkpoints:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No triage history found for thread ID {thread_id}",
+        )
+    return ThreadHistoryResponse(
+        thread_id=thread_id,
+        total_returned=len(checkpoints),
+        checkpoints=checkpoints,
+    )
