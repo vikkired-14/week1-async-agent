@@ -1,0 +1,50 @@
+[
+  {
+    "case_id": "err-01",
+    "category": "exact_error_code",
+    "query": "Transaction TXN-902 failed with DUPLICATE_IDEMPOTENCY_KEY during reconciliation",
+    "expected_sources": ["reconciliation_runbook.md"]
+  },
+  {
+    "case_id": "err-02",
+    "category": "exact_error_code",
+    "query": "Upstream ledger returned ERR_503_LEDGER_TIMEOUT during batch capture",
+    "expected_sources": ["gateway_timeout_runbook.md"]
+  },
+  {
+    "case_id": "err-03",
+    "category": "exact_error_code",
+    "query": "Payout batch halted with INSUFFICIENT_SETTLEMENT_RESERVE error",
+    "expected_sources": ["settlement_runbook.md"]
+  },
+  {
+    "case_id": "sem-01",
+    "category": "semantic_paraphrase",
+    "query": "Customer was billed twice after a retried webhook arrived late",
+    "expected_sources": ["reconciliation_runbook.md"]
+  },
+  {
+    "case_id": "sem-02",
+    "category": "semantic_paraphrase",
+    "query": "Bank partner stopped responding mid-capture and left payments hanging",
+    "expected_sources": ["gateway_timeout_runbook.md"]
+  },
+  {
+    "case_id": "sem-03",
+    "category": "semantic_paraphrase",
+    "query": "Merchant funds did not clear overnight because clearing balance ran dry",
+    "expected_sources": ["settlement_runbook.md"]
+  },
+  {
+    "case_id": "multi-01",
+    "category": "multi_source",
+    "query": "Duplicate reconciliation key caused double debit and merchant filed a chargeback dispute",
+    "expected_sources": ["reconciliation_runbook.md", "chargeback_runbook.md"]
+  },
+  {
+    "case_id": "multi-02",
+    "category": "multi_source",
+    "query": "Gateway timeout during settlement left reserve balance mismatched across ledger",
+    "expected_sources": ["gateway_timeout_runbook.md", "settlement_runbook.md"]
+  }
+]
