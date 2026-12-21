@@ -2,6 +2,8 @@ import hashlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -122,3 +124,106 @@ async def acquire_thread_lock(thread_id: str) -> AsyncIterator[None]:
                 yield
             finally:
                 await conn.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+
+
+@dataclass
+class PruneResult:
+    """Summary of a checkpoint retention sweep."""
+
+    scanned: int = 0
+    pruned_thread_ids: list[str] = field(default_factory=list)
+    dry_run_thread_ids: list[str] = field(default_factory=list)
+    skipped_pending: int = 0
+    skipped_locked: int = 0
+
+
+def _has_pending_interrupt(snapshot: Any) -> bool:
+    """Check if a LangGraph StateSnapshot has any pending interrupts."""
+    for task in getattr(snapshot, "tasks", None) or ():
+        if getattr(task, "interrupts", None):
+            return True
+    return False
+
+
+async def list_expired_checkpoint_threads(
+    older_than: datetime,
+    *,
+    limit: int = 100,
+    thread_id_prefix: str | None = None,
+) -> list[str]:
+    """List thread_ids of checkpoints older than the given datetime."""
+    pool = _pool
+    if pool is None:
+        logger.warning("Postgres pool not initialized; cannot list expired checkpoints")
+        return []
+    if thread_id_prefix is not None:
+        query = """
+            SELECT thread_id
+            FROM checkpoints
+            WHERE checkpoint ? 'ts' AND thread_id LIKE %s
+            GROUP BY thread_id
+            HAVING MAX((checkpoint->>'ts')::timestamptz) < %s
+            ORDER BY MAX((checkpoint->>'ts')::timestamptz) ASC
+            LIMIT %s
+        """
+        params: tuple[Any, ...] = (f"{thread_id_prefix}%", older_than, limit)
+    else:
+        query = """
+        SELECT thread_id
+        FROM checkpoints
+        WHERE checkpoint ? 'ts'
+        GROUP BY thread_id
+        HAVING MAX((checkpoint->>'ts')::timestamptz) < %s
+        ORDER BY MAX((checkpoint->>'ts')::timestamptz) ASC
+        LIMIT %s
+       """
+        params = (older_than, limit)
+    async with pool.connection() as conn:
+        async with conn.cursor() as curr:
+            await curr.execute(query, params)
+            rows = await curr.fetchall()
+
+    return [str(row["thread_id"]) for row in rows]
+
+
+async def prune_expired_threads(
+    agent: Any,
+    checkpointer: Any,
+    *,
+    older_than: datetime | None = None,
+    retention_days: int = 30,
+    limit: int = 100,
+    dry_run: bool = False,
+    thread_id_prefix: str | None = None,
+    candidate_thread_ids: list[str] | None = None,
+) -> PruneResult:
+    """Safely prune completed threads older than cutoff while protecting active HITL threads."""
+    cutoff = older_than or (datetime.now(UTC) - timedelta(days=retention_days))
+    candidates = (
+        candidate_thread_ids
+        if candidate_thread_ids is not None
+        else await list_expired_checkpoint_threads(
+            older_than=cutoff,
+            limit=limit,
+            thread_id_prefix=thread_id_prefix,
+        )
+    )
+    result = PruneResult(scanned=len(candidates))
+
+    for thread_id in candidates:
+        try:
+            async with acquire_thread_lock(thread_id):
+                snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
+                if _has_pending_interrupt(snapshot) or bool(getattr(snapshot, "next", ())):
+                    result.skipped_pending += 1
+                    continue
+                if dry_run:
+                    result.dry_run_thread_ids.append(thread_id)
+                else:
+                    await checkpointer.adelete_thread(thread_id)
+                    result.pruned_thread_ids.append(thread_id)
+        except ThreadLockConflictError:
+            result.skipped_locked += 1
+            continue
+
+    return result
