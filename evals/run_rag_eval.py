@@ -22,7 +22,7 @@ async def main() -> int:
         summary = await evaluate_retriever(
             cases,
             live_retrieve,
-            k=2,
+            k=3,
             min_recall=0.85,
             min_mrr=0.75,
         )

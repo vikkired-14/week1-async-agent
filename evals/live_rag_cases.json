@@ -14,8 +14,14 @@
   {
     "case_id": "err-03",
     "category": "exact_error_code",
-    "query": "Alert triggered for DOUBLE_ENTRY_IMBALANCE and LEDGER_BALANCE_MISMATCH",
-    "expected_sources": ["reconciliation_runbook.md#Ledger Balance Drift Investigation"]
+    "query": "Merchant integration rejecting notifications with WEBHOOK_INVALID_HMAC and ERR_401_WEBHOOK_AUTH",
+    "expected_sources": ["webhook_delivery_runbook.md#Webhook Signature Verification Failures"]
+  },
+  {
+    "case_id": "err-04",
+    "category": "exact_error_code",
+    "query": "Card network flagged REASON_CODE_10_4 and triggered MERCHANT_RISK_HOLD",
+    "expected_sources": ["chargeback_runbook.md#Fraudulent Card-Not-Present Chargeback Containment"]
   },
   {
     "case_id": "sem-01",
@@ -26,31 +32,55 @@
   {
     "case_id": "sem-02",
     "category": "semantic_paraphrase",
-    "query": "Retried event created duplicate entry while syncing settled batch",
-    "expected_sources": ["reconciliation_runbook.md#Duplicate Idempotency Key During Reconciliation"]
+    "query": "Debits and credits no longer sum to zero across ledger accounts",
+    "expected_sources": ["reconciliation_runbook.md#Ledger Balance Drift Investigation"]
   },
   {
     "case_id": "sem-03",
     "category": "semantic_paraphrase",
-    "query": "Debits and credits no longer sum to zero across accounts",
-    "expected_sources": ["reconciliation_runbook.md#Ledger Balance Drift Investigation"]
+    "query": "Merchant server took too long to acknowledge payment callback so events piled up in dead-letter queue",
+    "expected_sources": ["webhook_delivery_runbook.md#Merchant Endpoint Timeout and Dead-Letter Queue Replay"]
+  },
+  {
+    "case_id": "sem-04",
+    "category": "semantic_paraphrase",
+    "query": "Merchant missed the card network deadline to upload dispute proof packet",
+    "expected_sources": ["chargeback_runbook.md#Representment Evidence Submission Window"]
   },
   {
     "case_id": "multi-01",
     "category": "multi_source",
-    "query": "Upstream timeout left settlement pending and caused a ledger imbalance",
+    "query": "Duplicate reconciliation key caused double debit and customer filed a duplicate charge dispute",
+    "expected_sources": [
+      "reconciliation_runbook.md#Duplicate Idempotency Key During Reconciliation",
+      "chargeback_runbook.md#Duplicate Charge Dispute Triage"
+    ]
+  },
+  {
+    "case_id": "multi-02",
+    "category": "multi_source",
+    "query": "Upstream bank settlement timeout left payout pending and caused ledger balance mismatch",
     "expected_sources": [
       "reconciliation_runbook.md#Gateway Settlement Timeout Recovery",
       "reconciliation_runbook.md#Ledger Balance Drift Investigation"
     ]
   },
   {
-    "case_id": "multi-02",
+    "case_id": "multi-03",
     "category": "multi_source",
-    "query": "Duplicate key conflict during batch sync drifted account totals",
+    "query": "Merchant webhook timed out into DLQ and replaying the batch delivered older events out of order",
     "expected_sources": [
-      "reconciliation_runbook.md#Duplicate Idempotency Key During Reconciliation",
-      "reconciliation_runbook.md#Ledger Balance Drift Investigation"
+      "webhook_delivery_runbook.md#Merchant Endpoint Timeout and Dead-Letter Queue Replay",
+      "webhook_delivery_runbook.md#Out-of-Order Webhook Event Replay Handling"
+    ]
+  },
+  {
+    "case_id": "multi-04",
+    "category": "multi_source",
+    "query": "Cardholder disputed a duplicate charge and merchant missed the representment proof deadline",
+    "expected_sources": [
+      "chargeback_runbook.md#Duplicate Charge Dispute Triage",
+      "chargeback_runbook.md#Representment Evidence Submission Window"
     ]
   }
 ]
