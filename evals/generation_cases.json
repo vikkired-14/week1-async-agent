@@ -1,0 +1,38 @@
+[
+  {
+    "case_id": "gen-01",
+    "query": "Payment hit UPSTREAM_503 with GATEWAY_SETTLEMENT_TIMEOUT",
+    "expected_sources": ["reconciliation_runbook.md"],
+    "should_abstain": false
+  },
+  {
+    "case_id": "gen-02",
+    "query": "Card network flagged REASON_CODE_10_4 and triggered MERCHANT_RISK_HOLD",
+    "expected_sources": ["chargeback_runbook.md"],
+    "should_abstain": false
+  },
+  {
+    "case_id": "gen-03",
+    "query": "Merchant integration rejecting notifications with WEBHOOK_INVALID_HMAC",
+    "expected_sources": ["webhook_delivery_runbook.md"],
+    "should_abstain": false
+  },
+  {
+    "case_id": "gen-04",
+    "query": "Duplicate reconciliation key caused double debit and customer filed a duplicate charge dispute",
+    "expected_sources": ["reconciliation_runbook.md", "chargeback_runbook.md"],
+    "should_abstain": false
+  },
+  {
+    "case_id": "oos-01",
+    "query": "Customer passport upload failed KYC OCR verification during onboarding",
+    "expected_sources": [],
+    "should_abstain": true
+  },
+  {
+    "case_id": "oos-02",
+    "query": "iOS mobile app crashes on FaceID login screen after OS upgrade",
+    "expected_sources": [],
+    "should_abstain": true
+  }
+]

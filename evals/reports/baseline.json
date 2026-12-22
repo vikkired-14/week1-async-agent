@@ -1,0 +1,80 @@
+{
+  "timestamp_utc": "2026-12-22T14:55:02.804892+00:00",
+  "model_name": "gemini-3.5-flash-lite",
+  "passed_gate": true,
+  "avg_latency_ms": 0.0,
+  "metrics": {
+    "mean_citation_precision": 1.0,
+    "mean_citation_recall": 1.0,
+    "mean_groundedness": 1.0,
+    "abstention_accuracy": 1.0
+  },
+  "results": [
+    {
+      "case_id": "gen-01",
+      "should_abstain": false,
+      "abstained": false,
+      "citation_precision": 1.0,
+      "citation_recall": 1.0,
+      "groundedness": 1.0,
+      "abstention_correct": null,
+      "judge_reason": "Every remediation step, error code, and SLA mentioned in the answer is directly and fully supported by the retrieved chunks.",
+      "latency_ms": 0.0
+    },
+    {
+      "case_id": "gen-02",
+      "should_abstain": false,
+      "abstained": false,
+      "citation_precision": 1.0,
+      "citation_recall": 1.0,
+      "groundedness": 1.0,
+      "abstention_correct": null,
+      "judge_reason": "Every remediation step, error code, and threshold mentioned in the answer is directly supported by the retrieved chunks.",
+      "latency_ms": 0.0
+    },
+    {
+      "case_id": "gen-03",
+      "should_abstain": false,
+      "abstained": false,
+      "citation_precision": 1.0,
+      "citation_recall": 1.0,
+      "groundedness": 1.0,
+      "abstention_correct": null,
+      "judge_reason": "Every remediation step, error code, and timeframe in the ANSWER is directly supported by the retrieved chunks.",
+      "latency_ms": 0.0
+    },
+    {
+      "case_id": "gen-04",
+      "should_abstain": false,
+      "abstained": false,
+      "citation_precision": 1.0,
+      "citation_recall": 1.0,
+      "groundedness": 1.0,
+      "abstention_correct": null,
+      "judge_reason": "Every remediation step, error code, and claim in the ANSWER is directly supported by the retrieved runbook chunks.",
+      "latency_ms": 0.0
+    },
+    {
+      "case_id": "oos-01",
+      "should_abstain": true,
+      "abstained": true,
+      "citation_precision": null,
+      "citation_recall": null,
+      "groundedness": null,
+      "abstention_correct": true,
+      "judge_reason": "Out-of-scope abstention check",
+      "latency_ms": 0.0
+    },
+    {
+      "case_id": "oos-02",
+      "should_abstain": true,
+      "abstained": true,
+      "citation_precision": null,
+      "citation_recall": null,
+      "groundedness": null,
+      "abstention_correct": true,
+      "judge_reason": "Out-of-scope abstention check",
+      "latency_ms": 0.0
+    }
+  ]
+}
