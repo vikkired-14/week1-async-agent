@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from typing import Any
 
@@ -77,6 +78,38 @@ async def _execute_hybrid_rrf_query(
         return list(await cur.fetchall())
 
 
+def cap_chunks_per_doc[T](
+    items: Sequence[T],
+    top_k: int,
+    get_doc_id: Callable[[T], str],
+    *,
+    max_per_doc: int = 2,
+) -> list[T]:
+    if top_k <= 0:
+        return []
+    if max_per_doc <= 0:
+        raise ValueError("max_per_doc must be >= 1")
+
+    selected: list[T] = []
+    overflow: list[T] = []
+    counts: dict[str, int] = {}
+    for item in items:
+        doc_id = get_doc_id(item)
+        current_count = counts.get(doc_id, 0)
+        if current_count < max_per_doc:
+            selected.append(item)
+            counts[doc_id] = current_count + 1
+            if len(selected) == top_k:
+                return selected
+        else:
+            overflow.append(item)
+    for item in overflow:
+        if len(selected) == top_k:
+            break
+        selected.append(item)
+    return selected
+
+
 async def hybrid_search_runbooks(
     query: str,
     *,
@@ -92,16 +125,22 @@ async def hybrid_search_runbooks(
         "query": query,
         "candidate_limit": candidate_limit,
         "rrf_k": rrf_k,
-        "top_k": top_k,
+        "top_k": max(top_k, candidate_limit),
     }
     if pool is not None:
         async with pool.connection(timeout=10.0) as conn:
-            return await _execute_hybrid_rrf_query(conn, params)
-
-    settings = get_settings()
-    async with await psycopg.AsyncConnection.connect(settings.database_url) as conn:
-        await register_vector_async(conn)
-        return await _execute_hybrid_rrf_query(conn, params)
+            candidates = await _execute_hybrid_rrf_query(conn, params)
+    else:
+        settings = get_settings()
+        async with await psycopg.AsyncConnection.connect(settings.database_url) as conn:
+            await register_vector_async(conn)
+            candidates = await _execute_hybrid_rrf_query(conn, params)
+    return cap_chunks_per_doc(
+        candidates,
+        top_k,
+        get_doc_id=lambda row: str(row["doc_id"]),
+        max_per_doc=2,
+    )
 
 
 if __name__ == "__main__":
