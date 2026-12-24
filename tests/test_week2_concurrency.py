@@ -3,7 +3,7 @@ from typing import Any
 
 import httpx
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
@@ -24,7 +24,12 @@ def test_notify_oncall_fires_once_across_interrupt_and_resume(
 
     async def fake_investigate(state: TriageState) -> dict[str, Any]:
         return {
-            "messages": [AIMessage(content="FAILED | Error: DUPLICATE_IDEMPOTENCY_KEY on TXN-902")]
+            "messages": [
+                ToolMessage(
+                    content="FAILED | Error: DUPLICATE_IDEMPOTENCY_KEY on TXN-902",
+                    tool_call_id="mock-call-902",
+                )
+            ]
         }
 
     async def fake_synthesize(state: TriageState, config: RunnableConfig) -> dict[str, Any]:

@@ -3,7 +3,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 
@@ -39,7 +39,10 @@ def streaming_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
         if "TXN-902" in latest:
             return {
                 "messages": [
-                    AIMessage(content="FAILED | Error: DUPLICATE_IDEMPOTENCY_KEY on TXN-902")
+                    ToolMessage(
+                        content="FAILED | Error: DUPLICATE_IDEMPOTENCY_KEY on TXN-902",
+                        tool_call_id="mock-call-902",
+                    )
                 ]
             }
         return {"messages": [AIMessage(content="SETTLED | Amount: 4500.00 | No errors on TXN-901")]}

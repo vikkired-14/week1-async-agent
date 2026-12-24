@@ -41,7 +41,7 @@ async def test_readiness_returns_503_when_db_unavailable(
 
     transport = httpx.ASGITransport(app=app_module.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/health/ready")
+        response = await client.get("/ready")
 
     assert response.status_code == 503
     assert response.json()["database"] == "disconnected"

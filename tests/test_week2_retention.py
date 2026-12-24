@@ -2,7 +2,7 @@ import asyncio
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 
@@ -21,7 +21,10 @@ def test_prune_protects_pending_and_locked_threads_and_supports_dry_run(
         if "TXN-902" in latest:
             return {
                 "messages": [
-                    AIMessage(content="FAILED | Error: DUPLICATE_IDEMPOTENCY_KEY on TXN-902")
+                    ToolMessage(
+                        content="FAILED | Error: DUPLICATE_IDEMPOTENCY_KEY on TXN-902",
+                        tool_call_id="mock-call-902",
+                    )
                 ]
             }
         return {"messages": [AIMessage(content="SETTLED | Amount: 4500.00 | No errors on TXN-901")]}

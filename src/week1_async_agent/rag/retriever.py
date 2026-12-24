@@ -1,5 +1,7 @@
 import asyncio
+import logging
 import sys
+import time
 from collections.abc import Callable, Sequence
 from functools import lru_cache
 from typing import Any
@@ -12,6 +14,8 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from week1_async_agent.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 HYBRID_RRF_SQL = """
 WITH semantic AS (
@@ -119,7 +123,10 @@ async def hybrid_search_runbooks(
     pool: AsyncConnectionPool | None = None,
 ) -> list[dict[str, Any]]:
     """Run pgvector semantic search + Postgres FTS and fuse rankings with RRF."""
+    embed_started = time.perf_counter()
     query_vector = await _get_query_embedder().aembed_query(query)
+    embed_ms = (time.perf_counter() - embed_started) * 1000
+
     params: dict[str, Any] = {
         "embedding": Vector(query_vector),
         "query": query,
@@ -127,6 +134,7 @@ async def hybrid_search_runbooks(
         "rrf_k": rrf_k,
         "top_k": max(top_k, candidate_limit),
     }
+    db_started = time.perf_counter()
     if pool is not None:
         async with pool.connection(timeout=10.0) as conn:
             candidates = await _execute_hybrid_rrf_query(conn, params)
@@ -135,12 +143,22 @@ async def hybrid_search_runbooks(
         async with await psycopg.AsyncConnection.connect(settings.database_url) as conn:
             await register_vector_async(conn)
             candidates = await _execute_hybrid_rrf_query(conn, params)
-    return cap_chunks_per_doc(
+    db_ms = (time.perf_counter() - db_started) * 1000
+
+    results = cap_chunks_per_doc(
         candidates,
         top_k,
         get_doc_id=lambda row: str(row["doc_id"]),
         max_per_doc=2,
     )
+    logger.info(
+        "Hybrid search latency | embed_ms=%.1f db_ms=%.1f candidates=%d returned=%d",
+        embed_ms,
+        db_ms,
+        len(candidates),
+        len(results),
+    )
+    return results
 
 
 if __name__ == "__main__":

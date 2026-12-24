@@ -2,7 +2,7 @@ import asyncio
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
@@ -82,7 +82,14 @@ def test_interrupt_pause_and_resume_lifecycle(monkeypatch: pytest.MonkeyPatch) -
     """Verify full pause -> aget_state inspection -> Command(resume=...) offline via MemorySaver."""
 
     async def fake_investigate(state: TriageState) -> dict[str, Any]:
-        return {"messages": [AIMessage(content="Observed DUPLICATE_IDEMPOTENCY_KEY on TXN-902.")]}
+        return {
+            "messages": [
+                ToolMessage(
+                    content="Observed DUPLICATE_IDEMPOTENCY_KEY on TXN-902.",
+                    tool_call_id="mock-call-902",
+                )
+            ]
+        }
 
     async def fake_synthesize(state: TriageState, config: RunnableConfig) -> dict[str, Any]:
         thread_id = str(config.get("configurable", {}).get("thread_id", ""))

@@ -10,14 +10,50 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./db/01-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./db/02-audit-log.sql:/docker-entrypoint-initdb.d/02-audit-log.sql:ro
+      - ./db/03-pending-approvals.sql:/docker-entrypoint-initdb.d/03-pending-approvals.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U triage -d triage_db"]
+      test: [ "CMD-SHELL", "pg_isready -U triage -d triage_db" ]
       interval: 5s
       timeout: 5s
       retries: 5
 
-  volumes:
-    - pgdata:/var/lib/postgresql/data
-    - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
-    - ./db/02-audit-log.sql:/docker-entrypoint-initdb.d/02-audit-log.sql:ro
+  migrate:
+    build: .
+    container_name: week1-triage-migrate
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://triage:triage_dev@postgres:5432/triage_db
+    command: [ "python", "-m", "week1_async_agent.migrate" ]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    container_name: week1-triage-api
+    env_file:
+      - .env
+    environment:
+      # Override localhost from .env: inside Compose, Postgres lives at service name "postgres"
+      DATABASE_URL: postgresql://triage:triage_dev@postgres:5432/triage_db
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)" ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  pgdata:

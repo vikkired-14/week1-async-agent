@@ -4,17 +4,25 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import asdict
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
+from langchain_core.messages import AIMessage, BaseMessage
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from week1_async_agent.agent import TriageReport, get_active_agent, triage_agent
+from week1_async_agent.approval_sla import (
+    PendingApprovalItem,
+    sweep_pending_approvals,
+)
 from week1_async_agent.audit import record_audit_log as record_triage_audit
 from week1_async_agent.config import get_settings
+from week1_async_agent.context_control import TokenUsage, extract_token_usage
 from week1_async_agent.db import (
     ThreadLockConflictError,
     acquire_thread_lock,
@@ -22,13 +30,27 @@ from week1_async_agent.db import (
     close_db_pool,
     get_db_pool,
     init_db_pool,
+    list_open_pending_approvals,
+    mark_approval_escalated,
+    mark_approval_resolved,
+    upsert_pending_approval,
+)
+from week1_async_agent.guardrails import (
+    detect_prompt_injection,
+    redact_pii,
+    wrap_untrusted_text,
+)
+from week1_async_agent.observability import (
+    RequestIdMiddleware,
+    configure_logging,
+    thread_id_var,
 )
 from week1_async_agent.rag.retriever import hybrid_search_runbooks
+from week1_async_agent.security import MaxBodySizeMiddleware, require_internal_api_key
 
+configure_logging()
 logger = logging.getLogger(__name__)
 settings = get_settings()
-
-app = FastAPI(title="Week 1 Async AI Triage Service")
 
 AGENT_TIMEOUT_SECONDS = settings.agent_timeout_seconds
 STREAM_TIMEOUT_SECONDS = settings.stream_timeout_seconds
@@ -69,6 +91,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Week 1 Async AI Triage Service", lifespan=lifespan)
+app.add_middleware(MaxBodySizeMiddleware, max_bytes=settings.max_request_body_bytes)
+app.add_middleware(RequestIdMiddleware)
 
 
 class ApprovalRequest(BaseModel):
@@ -156,74 +180,113 @@ async def triage_incident(payload: TriageRequest, response: Response) -> TriageR
     started_at = time.perf_counter()
     active_thread_id = payload.thread_id or str(uuid4())
     response.headers["X-Thread-ID"] = active_thread_id
-    agent = get_active_agent()
+    thread_token = thread_id_var.set(active_thread_id)
     try:
-        async with acquire_thread_lock(active_thread_id):
-            result = await asyncio.wait_for(
-                agent.ainvoke(
-                    {"messages": [{"role": "user", "content": payload.message}]},
-                    config={
-                        "recursion_limit": settings.agent_recursion_limit,
-                        "configurable": {"thread_id": active_thread_id},
-                    },
-                ),
-                timeout=settings.agent_timeout_seconds,
+        safe_message, wrapped_message = _prepare_guardrailed_message(
+            payload.message, thread_id=active_thread_id
+        )
+        agent = get_active_agent()
+        prev_msg_count = 0
+        try:
+            async with acquire_thread_lock(active_thread_id):
+                if payload.thread_id and getattr(agent, "checkpointer", None) is not None:
+                    prev_snapshot = await agent.aget_state(
+                        {"configurable": {"thread_id": active_thread_id}}
+                    )
+                    prev_msg_count = (
+                        len(prev_snapshot.values.get("messages", [])) if prev_snapshot.values else 0
+                    )
+
+                result = await asyncio.wait_for(
+                    agent.ainvoke(
+                        {"messages": [{"role": "user", "content": wrapped_message}]},
+                        config={
+                            "recursion_limit": settings.agent_recursion_limit,
+                            "configurable": {"thread_id": active_thread_id},
+                        },
+                    ),
+                    timeout=settings.agent_timeout_seconds,
+                )
+        except ThreadLockConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            await record_triage_audit(
+                endpoint="/v1/triage",
+                incident_message=safe_message,
+                status="TIMEOUT",
+                latency_ms=latency_ms,
             )
-    except ThreadLockConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except TimeoutError as exc:
+            logger.error("Triage request timed out after %.1fs", settings.agent_timeout_seconds)
+            raise HTTPException(
+                status_code=504, detail="Agent timed out while processing request."
+            ) from exc
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            await record_triage_audit(
+                endpoint="/v1/triage",
+                incident_message=safe_message,
+                status="ERROR",
+                latency_ms=latency_ms,
+            )
+            logger.exception("Upstream triage agent failure")
+            raise HTTPException(
+                status_code=502, detail="Upstream AI triage service failed. Please retry."
+            ) from exc
+
+        report: TriageReport = result["structured_response"]
+        report.thread_id = active_thread_id
+
+        turn_messages = list(result.get("messages") or [])[prev_msg_count:]
+        synthesis_usage = result.get("synthesis_usage")
+        if isinstance(synthesis_usage, dict):
+            turn_messages.append(
+                AIMessage(
+                    content="",
+                    usage_metadata={
+                        "input_tokens": int(synthesis_usage.get("input_tokens", 0)),
+                        "output_tokens": int(synthesis_usage.get("output_tokens", 0)),
+                        "total_tokens": int(synthesis_usage.get("total_tokens", 0)),
+                    },
+                )
+            )
+        _log_turn_token_usage(active_thread_id, turn_messages)
+
         latency_ms = int((time.perf_counter() - started_at) * 1000)
+        is_interrupted = bool(result.get("__interrupt__"))
+        audit_status = "INTERRUPTED" if is_interrupted else "SUCCESS"
+        if is_interrupted:
+            response.status_code = 202
+            await upsert_pending_approval(
+                thread_id=active_thread_id,
+                transaction_id=report.transaction_id,
+                severity=report.severity,
+            )
         await record_triage_audit(
             endpoint="/v1/triage",
-            incident_message=payload.message,
-            status="TIMEOUT",
+            incident_message=safe_message,
+            status=audit_status,
             latency_ms=latency_ms,
+            report=report,
         )
-        logger.error("Triage request timed out after %.1fs", settings.agent_timeout_seconds)
-        raise HTTPException(
-            status_code=504, detail="Agent timed out while processing request."
-        ) from exc
-    except Exception as exc:
-        latency_ms = int((time.perf_counter() - started_at) * 1000)
-        await record_triage_audit(
-            endpoint="/v1/triage",
-            incident_message=payload.message,
-            status="ERROR",
-            latency_ms=latency_ms,
-        )
-        logger.exception("Upstream triage agent failure")
-        raise HTTPException(
-            status_code=502, detail="Upstream AI triage service failed. Please retry."
-        ) from exc
-
-    report: TriageReport = result["structured_response"]
-    report.thread_id = active_thread_id
-    latency_ms = int((time.perf_counter() - started_at) * 1000)
-
-    is_interrupted = bool(result.get("__interrupt__"))
-    aduit_status = "INTERRUPTED" if is_interrupted else "SUCCESS"
-    if is_interrupted:
-        response.status_code = 202
-    await record_triage_audit(
-        endpoint="/v1/triage",
-        incident_message=payload.message,
-        status=aduit_status,
-        latency_ms=latency_ms,
-        report=report,
-    )
-    return report
+        return report
+    finally:
+        thread_id_var.reset(thread_token)
 
 
 @app.post("/v1/triage/stream/legacy")
 async def triage_incident_stream(payload: TriageRequest) -> StreamingResponse:
+    safe_message, wrapped_message = _prepare_guardrailed_message(
+        payload.message, thread_id="legacy-stream"
+    )
+
     async def event_generator() -> AsyncIterator[str]:
         started_at = time.perf_counter()
         final_report: TriageReport | None = None
-
         try:
             async with asyncio.timeout(settings.stream_timeout_seconds):
                 async for event in triage_agent.astream_events(
-                    {"messages": [{"role": "user", "content": payload.message}]},
+                    {"messages": [{"role": "user", "content": wrapped_message}]},
                     config={"recursion_limit": settings.agent_recursion_limit},
                     version="v2",
                 ):
@@ -269,8 +332,8 @@ async def triage_incident_stream(payload: TriageRequest) -> StreamingResponse:
 
             latency_ms = int((time.perf_counter() - started_at) * 1000)
             audit_id = await record_triage_audit(
-                endpoint="/v1/triage/stream",
-                incident_message=payload.message,
+                endpoint="/v1/triage/stream/legacy",
+                incident_message=safe_message,
                 status="SUCCESS",
                 latency_ms=latency_ms,
                 report=final_report,
@@ -280,8 +343,8 @@ async def triage_incident_stream(payload: TriageRequest) -> StreamingResponse:
         except TimeoutError:
             latency_ms = int((time.perf_counter() - started_at) * 1000)
             await record_triage_audit(
-                endpoint="/v1/triage/stream",
-                incident_message=payload.message,
+                endpoint="/v1/triage/stream/legacy",
+                incident_message=safe_message,
                 status="TIMEOUT",
                 latency_ms=latency_ms,
             )
@@ -299,8 +362,8 @@ async def triage_incident_stream(payload: TriageRequest) -> StreamingResponse:
         except Exception:
             latency_ms = int((time.perf_counter() - started_at) * 1000)
             await record_triage_audit(
-                endpoint="/v1/triage/stream",
-                incident_message=payload.message,
+                endpoint="/v1/triage/stream/legacy",
+                incident_message=safe_message,
                 status="ERROR",
                 latency_ms=latency_ms,
             )
@@ -321,7 +384,7 @@ async def triage_incident_stream(payload: TriageRequest) -> StreamingResponse:
     )
 
 
-@app.get("/health/ready")
+@app.get("/ready")
 async def readiness_check(response: Response) -> dict[str, str]:
     if not await check_db_ready():
         response.status_code = 503
@@ -332,55 +395,68 @@ async def readiness_check(response: Response) -> dict[str, str]:
 @app.post("/v1/triage/{thread_id}/approve", response_model=TriageReport)
 async def approve_triage(thread_id: str, payload: ApprovalRequest) -> TriageReport:
     started_at = time.perf_counter()
+    safe_reviewer, _ = _prepare_guardrailed_message(payload.reviewer, thread_id=thread_id)
+    safe_notes, _ = _prepare_guardrailed_message(payload.notes, thread_id=thread_id)
+    safe_decision = {
+        "approved": payload.approved,
+        "reviewer": safe_reviewer,
+        "notes": safe_notes,
+    }
     agent = get_active_agent()
+    thread_token = thread_id_var.set(thread_id)
     try:
-        async with acquire_thread_lock(thread_id):
-            snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
-            if not snapshot.values and not snapshot.created_at:
-                raise HTTPException(
-                    status_code=404, detail=f"No active triage thread found for ID {thread_id}"
+        try:
+            async with acquire_thread_lock(thread_id):
+                snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
+                if not snapshot.values and not snapshot.created_at:
+                    raise HTTPException(
+                        status_code=404, detail=f"No active triage thread found for ID {thread_id}"
+                    )
+                pending = _extract_pending_interrupt(snapshot)
+                if pending is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"No pending approval interrupt found for thread {thread_id}",
+                    )
+                result = await asyncio.wait_for(
+                    agent.ainvoke(
+                        Command(resume=safe_decision),
+                        config={
+                            "recursion_limit": settings.agent_recursion_limit,
+                            "configurable": {"thread_id": thread_id},
+                        },
+                    ),
+                    timeout=settings.agent_timeout_seconds,
                 )
-            pending = _extract_pending_interrupt(snapshot)
-            if pending is None:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"No pending approval interrupt found for thread {thread_id}",
-                )
-            result = await asyncio.wait_for(
-                agent.ainvoke(
-                    Command(resume=payload.model_dump()),
-                    config={
-                        "recursion_limit": settings.agent_recursion_limit,
-                        "configurable": {"thread_id": thread_id},
-                    },
-                ),
-                timeout=settings.agent_timeout_seconds,
-            )
-    except HTTPException:
-        raise
-    except ThreadLockConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except TimeoutError as exc:
-        logger.warning("Approval resume timed out for thread %s", thread_id)
-        raise HTTPException(status_code=504, detail="Approval resume timed out.") from exc
-    except Exception as exc:
-        logger.exception("Failed to resume paused thread %s", thread_id)
-        raise HTTPException(
-            status_code=502,
-            detail="Failed to resume paused triage thread.",
-        ) from exc
-    report: TriageReport = result["structured_response"]
-    report.thread_id = thread_id
-    latency_ms = int((time.perf_counter() - started_at) * 1000)
-    audit_message = f"Reviewer={payload.reviewer} approved={payload.approved}: {payload.notes}"
-    await record_triage_audit(
-        endpoint=f"/v1/triage/{thread_id}/approve",
-        incident_message=audit_message,
-        status=report.approval_status,
-        latency_ms=latency_ms,
-        report=report,
-    )
-    return report
+        except HTTPException:
+            raise
+        except ThreadLockConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            logger.warning("Approval resume timed out for thread %s", thread_id)
+            raise HTTPException(status_code=504, detail="Approval resume timed out.") from exc
+        except Exception as exc:
+            logger.exception("Failed to resume paused thread %s", thread_id)
+            raise HTTPException(
+                status_code=502,
+                detail="Failed to resume paused triage thread.",
+            ) from exc
+
+        report: TriageReport = result["structured_response"]
+        report.thread_id = thread_id
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        audit_message = f"Reviewer={safe_reviewer} approved={payload.approved}: {safe_notes}"
+        await mark_approval_resolved(thread_id, report.approval_status)
+        await record_triage_audit(
+            endpoint=f"/v1/triage/{thread_id}/approve",
+            incident_message=audit_message,
+            status=report.approval_status,
+            latency_ms=latency_ms,
+            report=report,
+        )
+        return report
+    finally:
+        thread_id_var.reset(thread_token)
 
 
 @app.get("/v1/triage/{thread_id}", response_model=ThreadStateResponse)
@@ -416,13 +492,17 @@ async def get_triage_thread_state(thread_id: str) -> ThreadStateResponse:
 async def stream_triage_incident(payload: TriageRequest) -> StreamingResponse:
     started_at = time.perf_counter()
     active_thread_id = payload.thread_id or str(uuid4())
+    safe_message, wrapped_message = _prepare_guardrailed_message(
+        payload.message, thread_id=active_thread_id
+    )
     agent = get_active_agent()
 
     async def event_stream() -> AsyncIterator[str]:
+        thread_token = thread_id_var.set(active_thread_id)
         latest_report: TriageReport | None = None
         interrupted = False
         audit_status = "SUCCESS"
-
+        turn_messages: list[BaseMessage] = []
         # Emit thread_started at t=0ms so clients know the thread_id even if the stream drops
         yield _format_sse_event("thread_started", {"thread_id": active_thread_id})
 
@@ -430,7 +510,7 @@ async def stream_triage_incident(payload: TriageRequest) -> StreamingResponse:
             async with acquire_thread_lock(active_thread_id):
                 async with asyncio.timeout(settings.agent_timeout_seconds):
                     async for chunk in agent.astream(
-                        {"messages": [{"role": "user", "content": payload.message}]},
+                        {"messages": [{"role": "user", "content": wrapped_message}]},
                         config={
                             "recursion_limit": settings.agent_recursion_limit,
                             "configurable": {"thread_id": active_thread_id},
@@ -455,6 +535,31 @@ async def stream_triage_incident(payload: TriageRequest) -> StreamingResponse:
                         else:
                             for node_name, node_output in chunk.items():
                                 if isinstance(node_output, dict):
+                                    new_msgs = node_output.get("messages")
+                                    if isinstance(new_msgs, list):
+                                        turn_messages.extend(
+                                            msg for msg in new_msgs if isinstance(msg, BaseMessage)
+                                        )
+                                    elif isinstance(new_msgs, BaseMessage):
+                                        turn_messages.append(new_msgs)
+                                    synthesis_usage = node_output.get("synthesis_usage")
+                                    if isinstance(synthesis_usage, dict):
+                                        turn_messages.append(
+                                            AIMessage(
+                                                content="",
+                                                usage_metadata={
+                                                    "input_tokens": int(
+                                                        synthesis_usage.get("input_tokens", 0)
+                                                    ),
+                                                    "output_tokens": int(
+                                                        synthesis_usage.get("output_tokens", 0)
+                                                    ),
+                                                    "total_tokens": int(
+                                                        synthesis_usage.get("total_tokens", 0)
+                                                    ),
+                                                },
+                                            )
+                                        )
                                     raw_report = node_output.get("structured_response")
                                     if raw_report is not None:
                                         latest_report = (
@@ -497,14 +602,22 @@ async def stream_triage_incident(payload: TriageRequest) -> StreamingResponse:
                 },
             )
         finally:
+            _log_turn_token_usage(active_thread_id, turn_messages)
             latency_ms = int((time.perf_counter() - started_at) * 1000)
+            if interrupted and latest_report is not None:
+                await upsert_pending_approval(
+                    thread_id=active_thread_id,
+                    transaction_id=latest_report.transaction_id,
+                    severity=latest_report.severity,
+                )
             await record_triage_audit(
                 endpoint="/v1/triage/stream",
-                incident_message=payload.message,
+                incident_message=safe_message,
                 status=audit_status,
                 latency_ms=latency_ms,
                 report=latest_report,
             )
+            thread_id_var.reset(thread_token)
 
     return StreamingResponse(
         event_stream(),
@@ -568,7 +681,9 @@ async def get_triage_thread_history(
     )
 
 
-@app.get("/v1/debug/search", include_in_schema=True)
+@app.get(
+    "/v1/debug/search", include_in_schema=True, dependencies=[Depends(require_internal_api_key)]
+)
 async def debug_search_runbooks(
     q: Annotated[str, Query(min_length=1, max_length=500)],
     k: Annotated[int, Query(ge=1, le=10)] = 3,
@@ -585,3 +700,148 @@ async def debug_search_runbooks(
         for row in rows
     ]
     return {"query": q, "k": k, "sources": sources, "hits": hits}
+
+
+def _prepare_guardrailed_message(raw_text: str, *, thread_id: str) -> tuple[str, str]:
+    """Return (audit_safe_text, llm_wrapped_text) for incoming user text."""
+    redacted = redact_pii(raw_text)
+    if redacted.counts:
+        logger.info("Redacted PII for thread %s: %s", thread_id, redacted.counts)
+    flags = detect_prompt_injection(redacted.text)
+    if flags:
+        logger.warning(
+            "Prompt injection pattern(s) detected for thread %s: %s",
+            thread_id,
+            flags,
+        )
+    wrapped = wrap_untrusted_text("user_incident", redacted.text)
+    return redacted.text, wrapped
+
+
+def _log_turn_token_usage(thread_id: str, messages: list[BaseMessage]) -> TokenUsage:
+    usage = extract_token_usage(
+        messages,
+        input_cost_per_million=settings.llm_input_cost_per_million,
+        output_cost_per_million=settings.llm_output_cost_per_million,
+    )
+    logger.info(
+        "Token usage | thread_id=%s in=%d out=%d total=%d est_usd=%.6f",
+        thread_id,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+        usage.estimated_cost_usd,
+    )
+    return usage
+
+
+@app.post("/v1/internal/sla/sweep", dependencies=[Depends(require_internal_api_key)])
+async def trigger_approval_sla_sweep(
+    escalate_after_seconds: float | None = Query(default=None, gt=0),
+    expire_after_seconds: float | None = Query(default=None, gt=0),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    escalate_sec = (
+        escalate_after_seconds
+        if escalate_after_seconds is not None
+        else settings.approval_escalate_after_seconds
+    )
+    expire_sec = (
+        expire_after_seconds
+        if expire_after_seconds is not None
+        else settings.approval_expire_after_seconds
+    )
+    if not 0 < escalate_sec < expire_sec:
+        raise HTTPException(
+            status_code=422,
+            detail="Must satisfy 0 < escalate_after_seconds < expire_after_seconds",
+        )
+
+    rows = await list_open_pending_approvals(limit=limit)
+    items = [
+        PendingApprovalItem(
+            thread_id=str(row["thread_id"]),
+            transaction_id=str(row["transaction_id"]),
+            severity=str(row["severity"]),
+            created_at=row["created_at"].astimezone(UTC),
+            escalated=bool(row["escalated"]),
+        )
+        for row in rows
+    ]
+    agent = get_active_agent()
+
+    async def escalate_fn(item: PendingApprovalItem) -> bool:
+        thread_token = thread_id_var.set(item.thread_id)
+        try:
+            async with acquire_thread_lock(item.thread_id):
+                snapshot = await agent.aget_state({"configurable": {"thread_id": item.thread_id}})
+                if _extract_pending_interrupt(snapshot) is None:
+                    await mark_approval_resolved(item.thread_id, "ALREADY_RESOLVED")
+                    return False
+                logger.warning(
+                    "SLA escalation dispatched | key=escalate-%s txn=%s severity=%s",
+                    item.thread_id,
+                    item.transaction_id,
+                    item.severity,
+                )
+                await mark_approval_escalated(item.thread_id)
+                return True
+        except ThreadLockConflictError:
+            return False
+        finally:
+            thread_id_var.reset(thread_token)
+
+    async def expire_fn(item: PendingApprovalItem) -> bool:
+        thread_token = thread_id_var.set(item.thread_id)
+        started_at = time.perf_counter()
+        try:
+            async with acquire_thread_lock(item.thread_id):
+                snapshot = await agent.aget_state({"configurable": {"thread_id": item.thread_id}})
+                if _extract_pending_interrupt(snapshot) is None:
+                    await mark_approval_resolved(item.thread_id, "ALREADY_RESOLVED")
+                    return False
+
+                result = await asyncio.wait_for(
+                    agent.ainvoke(
+                        Command(
+                            resume={
+                                "approved": False,
+                                "reviewer": "sla-sweeper",
+                                "notes": "Approval SLA expired (fail-closed).",
+                            }
+                        ),
+                        config={
+                            "recursion_limit": settings.agent_recursion_limit,
+                            "configurable": {"thread_id": item.thread_id},
+                        },
+                    ),
+                    timeout=settings.agent_timeout_seconds,
+                )
+                report: TriageReport = result["structured_response"]
+                report.thread_id = item.thread_id
+                await mark_approval_resolved(item.thread_id, "SLA_EXPIRED")
+                latency_ms = int((time.perf_counter() - started_at) * 1000)
+                await record_triage_audit(
+                    endpoint="/v1/internal/sla/sweep",
+                    incident_message=(
+                        f"SLA expired for txn={item.transaction_id}: fail-closed REJECTED"
+                    ),
+                    status="SLA_EXPIRED",
+                    latency_ms=latency_ms,
+                    report=report,
+                )
+                return True
+        except ThreadLockConflictError:
+            return False
+        finally:
+            thread_id_var.reset(thread_token)
+
+    summary = await sweep_pending_approvals(
+        items,
+        now=datetime.now(UTC),
+        escalate_after_seconds=escalate_sec,
+        expire_after_seconds=expire_sec,
+        escalate_fn=escalate_fn,
+        expire_fn=expire_fn,
+    )
+    return asdict(summary)

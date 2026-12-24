@@ -21,6 +21,7 @@ def test_save_gen_report_writes_metrics_and_latency(tmp_path: Path) -> None:
     ]
 
     async def fake_agent(query: str) -> AgentOutput:
+        await asyncio.sleep(0.01)
         return AgentOutput(
             answer="Follow reconciliation steps.",
             citations=["reconciliation_runbook.md"],
@@ -38,7 +39,7 @@ def test_save_gen_report_writes_metrics_and_latency(tmp_path: Path) -> None:
     loaded = json.loads(out_file.read_text(encoding="utf-8"))
     assert loaded["model_name"] == "gemini-3.5-flash-lite"
     assert loaded["metrics"]["mean_groundedness"] == 1.0
-    assert loaded["avg_latency_ms"] >= 0.0
+    assert loaded["avg_latency_ms"] >= 5.0
     assert len(loaded["results"]) == 1
 
 

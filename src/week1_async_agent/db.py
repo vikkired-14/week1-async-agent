@@ -227,3 +227,86 @@ async def prune_expired_threads(
             continue
 
     return result
+
+
+async def upsert_pending_approval(
+    *,
+    thread_id: str,
+    transaction_id: str,
+    severity: str,
+) -> None:
+    """Record (or reset on a new turn) a thread paused at PENDING_APPROVAL."""
+    if _pool is None:
+        return
+    async with _pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO pending_approvals (thread_id, transaction_id, severity)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (thread_id) DO UPDATE SET
+                    transaction_id = EXCLUDED.transaction_id,
+                    severity = EXCLUDED.severity,
+                    created_at = NOW(),
+                    escalated_at = NULL,
+                    resolved_at = NULL,
+                    resolution = NULL
+                """,
+                (thread_id, transaction_id, severity),
+            )
+
+
+async def list_open_pending_approvals(*, limit: int = 100) -> list[dict[str, Any]]:
+    """Return open (unresolved) pending approvals oldest-first."""
+    if _pool is None:
+        return []
+    async with _pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT
+                    thread_id,
+                    transaction_id,
+                    severity,
+                    created_at,
+                    (escalated_at IS NOT NULL) AS escalated
+                FROM pending_approvals
+                WHERE resolved_at IS NULL
+                ORDER BY created_at ASC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            return list(await cur.fetchall())
+
+
+async def mark_approval_escalated(thread_id: str) -> None:
+    """Stamp escalated_at once so repeat sweeps do not re-page secondary on-call."""
+    if _pool is None:
+        return
+    async with _pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE pending_approvals
+                SET escalated_at = NOW()
+                WHERE thread_id = %s AND resolved_at IS NULL AND escalated_at IS NULL
+                """,
+                (thread_id,),
+            )
+
+
+async def mark_approval_resolved(thread_id: str, resolution: str) -> None:
+    """Close a pending approval after human sign-off or SLA expiry."""
+    if _pool is None:
+        return
+    async with _pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE pending_approvals
+                SET resolved_at = NOW(), resolution = %s
+                WHERE thread_id = %s AND resolved_at IS NULL
+                """,
+                (resolution, thread_id),
+            )

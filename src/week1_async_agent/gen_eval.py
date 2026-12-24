@@ -49,6 +49,12 @@ class GenEvalSummary:
     passed_gate: bool
     results: list[GenCaseResult]
 
+    @property
+    def mean_latency_ms(self) -> float:
+        if not self.results:
+            return 0.0
+        return round(sum(r.latency_ms for r in self.results) / len(self.results), 1)
+
 
 # (query) -> AgentOutput
 AgentFn = Callable[[str], Awaitable[AgentOutput]]
@@ -156,8 +162,8 @@ async def evaluate_generation(
     results: list[GenCaseResult] = []
 
     for case in cases:
-        output = await agent_fn(case.query)
         start = time.perf_counter()
+        output = await agent_fn(case.query)
         elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
         case_result = await score_case(case, output, judge_fn)
         case_result.latency_ms = elapsed_ms

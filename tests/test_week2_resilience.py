@@ -183,7 +183,12 @@ def test_history_endpoint_returns_checkpoint_chain_and_404_for_unknown(
 
     async def fake_investigate(state: TriageState) -> dict[str, Any]:
         return {
-            "messages": [AIMessage(content="FAILED | Error: DUPLICATE_IDEMPOTENCY_KEY on TXN-902")]
+            "messages": [
+                ToolMessage(
+                    content="FAILED | Error: DUPLICATE_IDEMPOTENCY_KEY on TXN-902",
+                    tool_call_id="mock-call-902",
+                )
+            ]
         }
 
     async def fake_synthesize(state: TriageState, config: RunnableConfig) -> dict[str, Any]:
