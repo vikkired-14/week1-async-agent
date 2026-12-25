@@ -39,13 +39,13 @@ async def init_db_pool() -> AsyncConnectionPool[Any]:
     settings = get_settings()
     pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
         conninfo=settings.database_url,
-        min_size=2,
-        max_size=10,
+        min_size=settings.db_pool_min_size,
+        max_size=settings.db_pool_max_size,
         open=False,
         kwargs={"row_factory": dict_row},
         configure=_configure_connection,
     )
-    await pool.open(wait=True, timeout=10.0)
+    await pool.open(wait=True, timeout=settings.db_pool_timeout_seconds)
 
     checkpointer = AsyncPostgresSaver(pool)
     await checkpointer.setup()

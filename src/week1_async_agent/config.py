@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     approval_escalate_after_seconds: float = 1800.0  # 30 minutes
     approval_expire_after_seconds: float = 3600.0  # 60 minutes
 
+    db_pool_min_size: int = 2
+    db_pool_max_size: int = 20
+    db_pool_timeout_seconds: float = 10.0
+
 
 @lru_cache
 def get_settings() -> Settings:
