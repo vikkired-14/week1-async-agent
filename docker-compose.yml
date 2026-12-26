@@ -40,6 +40,7 @@ services:
     environment:
       # Override localhost from .env: inside Compose, Postgres lives at service name "postgres"
       DATABASE_URL: postgresql://triage:triage_dev@postgres:5432/triage_db
+      RUN_DB_MIGRATIONS_ON_STARTUP: "false"
     ports:
       - "8000:8000"
     depends_on:

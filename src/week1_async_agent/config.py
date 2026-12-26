@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     db_pool_min_size: int = 2
     db_pool_max_size: int = 20
     db_pool_timeout_seconds: float = 10.0
+    run_db_migrations_on_startup: bool = False
 
 
 @lru_cache

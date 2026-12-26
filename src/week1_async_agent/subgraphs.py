@@ -1,8 +1,9 @@
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import RetryPolicy
@@ -23,7 +24,7 @@ NodeFn = Callable[..., Awaitable[dict[str, Any]]]
 class RemediationState(TypedDict, total=False):
     """Narrow state contract for the deterministic remediation subgraph (no LLM usage fields)."""
 
-    messages: list[AnyMessage]
+    messages: Annotated[list[AnyMessage], add_messages]
     structured_response: TriageReport | None
     requires_approval: bool
 

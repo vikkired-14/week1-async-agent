@@ -48,11 +48,18 @@ async def init_db_pool() -> AsyncConnectionPool[Any]:
     await pool.open(wait=True, timeout=settings.db_pool_timeout_seconds)
 
     checkpointer = AsyncPostgresSaver(pool)
-    await checkpointer.setup()
+    if settings.run_db_migrations_on_startup:
+        await checkpointer.setup()
 
     _pool = pool
     _checkpointer = checkpointer
-    logger.info("PostgreSQL pool and LangGraph checkpointer initialized (min=2, max=10)")
+    logger.info(
+        "PostgreSQL pool and LangGraph checkpointer initialized "
+        "(min=%d, max=%d, startup_migrations=%s)",
+        settings.db_pool_min_size,
+        settings.db_pool_max_size,
+        settings.run_db_migrations_on_startup,
+    )
     return _pool
 
 

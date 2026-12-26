@@ -114,8 +114,17 @@ async def test_composed_graph_propagates_interrupt_and_resumes_across_subgraphs(
         config=config,
     )
     assert "__interrupt__" in paused
-    assert paused["structured_response"].severity == "HIGH"
-    assert paused["structured_response"].approval_status == "PENDING_APPROVAL"
+    assert paused["__interrupt__"][0].value["severity"] == "HIGH"
+    # While paused inside a child subgraph, the parent graph hasn't received the child's
+    # final output yet; inspect the child subgraph snapshot via subgraphs=True.
+    parent_snapshot = await composed.aget_state(config, subgraphs=True)
+    child_state = parent_snapshot.tasks[0].state
+    assert child_state is not None
+    child_values = child_state.values
+    assert isinstance(child_values, dict)
+    child_report: TriageReport = child_values["structured_response"]
+    assert child_report.severity == "HIGH"
+    assert child_report.approval_status == "PENDING_APPROVAL"
 
     # Step 2: Resuming the PARENT graph continues inside the child remediation subgraph
     resumed = await composed.ainvoke(
@@ -124,6 +133,7 @@ async def test_composed_graph_propagates_interrupt_and_resumes_across_subgraphs(
     )
     assert "__interrupt__" not in resumed
     final_report: TriageReport = resumed["structured_response"]
+    assert final_report.severity == "HIGH"
     assert final_report.approval_status == "APPROVED"
     assert final_report.reviewer_notes is not None
     assert "oncall-lead" in final_report.reviewer_notes
